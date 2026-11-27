@@ -1,0 +1,2 @@
+// Merchant data model.
+export {};

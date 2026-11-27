@@ -1,0 +1,2 @@
+// Flutterwave payment adapter.
+export {};

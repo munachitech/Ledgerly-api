@@ -1,0 +1,2 @@
+// Mono payment adapter.
+export {};

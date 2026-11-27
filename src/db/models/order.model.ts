@@ -1,0 +1,2 @@
+// Order data model.
+export {};

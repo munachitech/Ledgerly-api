@@ -1,0 +1,2 @@
+// Database seed script.
+export {};

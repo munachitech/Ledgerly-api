@@ -1,0 +1,2 @@
+// Transaction data model.
+export {};

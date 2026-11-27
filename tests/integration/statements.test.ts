@@ -1,0 +1,2 @@
+// Statement integration tests.
+export {};

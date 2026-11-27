@@ -1,0 +1,1 @@
+Parse statement data into a structured reconciliation format.

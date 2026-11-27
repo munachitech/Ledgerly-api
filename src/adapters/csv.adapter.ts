@@ -1,0 +1,2 @@
+// CSV statement adapter.
+export {};

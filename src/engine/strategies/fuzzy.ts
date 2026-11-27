@@ -1,0 +1,2 @@
+// Fuzzy matching strategy.
+export {};
