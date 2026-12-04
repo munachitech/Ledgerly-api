@@ -1,5 +1,7 @@
 # Payment Reconciliation API (core slice)
 
+## Descrption of the project, why and what it does  goes here
+
 Webhook in -> signature check -> duplicate check (Redis) -> queue (BullMQ) -> worker -> ledger (PostgreSQL).
 
 ## Run it
