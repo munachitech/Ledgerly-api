@@ -1,0 +1,558 @@
+// =============================================================================
+// Payment Reconciliation API: multi-tenant schema
+//
+// Conventions
+//  - Amounts are integer MINOR units (kobo) stored as BigInt. Never floats.
+//  - Every tenant-owned table has tenantId. Postgres Row-Level Security (see
+//    prisma/rls.sql) enforces isolation; Prisma cannot express RLS itself.
+//  - IDs are DB-generated UUIDs (gen_random_uuid) so raw SQL inserts also work.
+//  - Columns are snake_case in the database, camelCase in TypeScript.
+//  - Prisma returns BigInt as JS `bigint`: convert at the API boundary
+//    (JSON cannot serialize bigint).
+//  - Identity tables (Tenant, User, Membership, ApiKey, GatewayConnection) have
+//    NO RLS because they are looked up BEFORE the tenant is known (login,
+//    API-key auth, webhook secret lookup).
+// =============================================================================
+
+generator client {
+  provider   = "prisma-client-js"
+  engineType = "client" // WASM query compiler + driver adapter: no native engine binary
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL") // runtime role (non-superuser, RLS enforced)
+  directUrl = env("MIGRATION_DATABASE_URL") // owner role: used by `prisma migrate`
+}
+
+// ----------------------------------------------------------------------------
+// Enums
+// ----------------------------------------------------------------------------
+
+enum TenantStatus {
+  active
+  suspended
+}
+
+enum Plan {
+  free
+  growth
+  enterprise
+}
+
+/// Role of a person INSIDE one tenant (the merchant admin side).
+enum MemberRole {
+  owner // everything, incl. billing and deleting the account
+  admin // team, API keys, gateways, rules
+  finance // review and resolve exceptions, run reports
+  viewer // read-only
+}
+
+/// Role of OUR staff (the platform admin side). Separate table, separate login.
+enum PlatformRole {
+  super_admin
+  support
+}
+
+enum Provider {
+  paystack
+  flutterwave
+}
+
+enum KeyEnvironment {
+  test
+  live
+}
+
+enum TransactionStatus {
+  success
+  failed
+  pending
+}
+
+enum LedgerEntryType {
+  credit
+  debit
+  reversal
+}
+
+enum OrderStatus {
+  pending
+  paid
+  partially_paid
+  overpaid
+  refunded
+  cancelled
+}
+
+enum StatementSource {
+  csv
+  pdf
+  mono
+}
+
+enum StatementStatus {
+  uploaded
+  processing
+  processed
+  failed
+}
+
+enum MatchStrategy {
+  exact
+  fee_tolerant
+  fuzzy
+  manual
+}
+
+enum ExceptionType {
+  unmatched_deposit // money arrived, no order
+  unmatched_order // order marked paid, no money found
+  amount_mismatch
+  fee_variance
+  duplicate
+  missing_webhook // bank shows money the gateway never told us about
+  refund_or_chargeback
+}
+
+enum ExceptionStatus {
+  open
+  in_review
+  resolved
+  ignored
+}
+
+enum DeliveryStatus {
+  pending
+  delivered
+  failed
+}
+
+enum ActorType {
+  user
+  api_key
+  platform_admin
+  system
+}
+
+// ----------------------------------------------------------------------------
+// Business profile (tenant) and people
+// ----------------------------------------------------------------------------
+
+/// The BUSINESS PROFILE. One row per merchant account.
+model Tenant {
+  id              String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  name            String
+  legalName       String?      @map("legal_name")
+  slug            String       @unique // human-friendly handle, e.g. "acme-ltd"
+  country         String       @default("NG") // ISO 3166-1 alpha-2
+  defaultCurrency String       @default("NGN") @map("default_currency") // ISO 4217
+  timezone        String       @default("Africa/Lagos") // IANA zone
+  contactEmail    String?      @map("contact_email")
+  website         String?
+  status          TenantStatus @default(active)
+  plan            Plan         @default(free)
+  /// Free-form per-tenant settings (branding, notification prefs). Not for secrets.
+  settings        Json         @default("{}")
+  createdAt       DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt       DateTime     @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  memberships        Membership[]
+  apiKeys            ApiKey[]
+  gatewayConnections GatewayConnection[]
+  bankAccounts       BankAccount[]
+  orders             Order[]
+  transactions       Transaction[]
+  ledgerEntries      LedgerEntry[]
+  statements         Statement[]
+  statementLines     StatementLine[]
+  matches            Match[]
+  exceptions         Exception[]
+  matchingRules      MatchingRules?
+  webhookEndpoints   WebhookEndpoint[]
+  webhookDeliveries  WebhookDelivery[]
+  auditLogs          AuditLog[]
+
+  @@map("tenants")
+}
+
+/// The USER PROFILE. A person. Not tied to one tenant: one person can belong to several.
+model User {
+  id           String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  email        String    @unique
+  name         String
+  passwordHash String    @map("password_hash") // argon2id or bcrypt hash, never the password
+  mfaEnabled   Boolean   @default(false) @map("mfa_enabled")
+  isActive     Boolean   @default(true) @map("is_active")
+  lastLoginAt  DateTime? @map("last_login_at") @db.Timestamptz(6)
+  createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt    DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  memberships Membership[]
+
+  @@map("users")
+}
+
+/// Links a person to a tenant with a role. This is how multi-tenant access works.
+model Membership {
+  id        String     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId    String     @map("user_id") @db.Uuid
+  tenantId  String     @map("tenant_id") @db.Uuid
+  role      MemberRole @default(viewer)
+  createdAt DateTime   @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, tenantId])
+  @@index([tenantId])
+  @@map("memberships")
+}
+
+/// The PLATFORM ADMIN side: our own staff. Never mixed with tenant users.
+model PlatformAdmin {
+  id           String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  email        String       @unique
+  name         String
+  passwordHash String       @map("password_hash")
+  role         PlatformRole @default(support)
+  mfaEnabled   Boolean      @default(true) @map("mfa_enabled")
+  lastLoginAt  DateTime?    @map("last_login_at") @db.Timestamptz(6)
+  createdAt    DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@map("platform_admins")
+}
+
+/// How developers authenticate to the API. Only a HASH is stored; the full key is shown once.
+model ApiKey {
+  id          String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId    String         @map("tenant_id") @db.Uuid
+  name        String
+  /// First characters, safe to display, e.g. "rk_live_a1b2". Used to find the key.
+  prefix      String         @unique
+  keyHash     String         @unique @map("key_hash") // SHA-256 of the full key
+  environment KeyEnvironment @default(test)
+  scopes      String[] // e.g. ["orders:write", "exceptions:read"]
+  createdById String?        @map("created_by_id") @db.Uuid
+  lastUsedAt  DateTime?      @map("last_used_at") @db.Timestamptz(6)
+  expiresAt   DateTime?      @map("expires_at") @db.Timestamptz(6)
+  revokedAt   DateTime?      @map("revoked_at") @db.Timestamptz(6)
+  createdAt   DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId])
+  @@map("api_keys")
+}
+
+// ----------------------------------------------------------------------------
+// Connections to money sources
+// ----------------------------------------------------------------------------
+
+/// Each merchant connects THEIR OWN gateway account, so each has their own webhook secret.
+model GatewayConnection {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId  String   @map("tenant_id") @db.Uuid
+  provider  Provider
+  secretEnc String   @map("secret_enc") // AES-256-GCM, see utils/secretBox.ts
+  active    Boolean  @default(true)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, provider])
+  @@map("gateway_connections")
+}
+
+/// A bank account the merchant reconciles against. Never store the full account number.
+model BankAccount {
+  id                String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId          String   @map("tenant_id") @db.Uuid
+  bankName          String   @map("bank_name")
+  accountName       String?  @map("account_name")
+  accountLast4      String   @map("account_last4") @db.VarChar(4)
+  currency          String   @default("NGN")
+  /// Set when linked through an Open Banking aggregator (Mono). Null for CSV-only accounts.
+  externalAccountId String?  @map("external_account_id")
+  createdAt         DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  tenant     Tenant      @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  statements Statement[]
+
+  @@index([tenantId])
+  @@map("bank_accounts")
+}
+
+// ----------------------------------------------------------------------------
+// What the merchant EXPECTS to be paid
+// ----------------------------------------------------------------------------
+
+model Order {
+  id               String      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId         String      @map("tenant_id") @db.Uuid
+  /// The merchant's own order number. Unique per tenant, not globally.
+  externalRef      String      @map("external_ref")
+  amountKobo       BigInt      @map("amount_kobo")
+  currency         String      @default("NGN")
+  /// The gateway reference the customer will pay with, when known. Primary match key.
+  paymentReference String?     @map("payment_reference")
+  customerEmail    String?     @map("customer_email")
+  status           OrderStatus @default(pending)
+  metadata         Json        @default("{}")
+  createdAt        DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt        DateTime    @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  tenant     Tenant      @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  matches    Match[]
+  exceptions Exception[]
+
+  @@unique([tenantId, externalRef])
+  @@index([tenantId, status])
+  @@index([tenantId, paymentReference])
+  @@map("orders")
+}
+
+// ----------------------------------------------------------------------------
+// What the gateway SAYS happened, and the permanent record
+// ----------------------------------------------------------------------------
+
+/// A payment reported by a gateway. Matches the table the ingestion code already writes.
+model Transaction {
+  id            String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId      String            @map("tenant_id") @db.Uuid
+  provider      Provider
+  reference     String
+  amountKobo    BigInt            @map("amount_kobo")
+  feeKobo       BigInt            @default(0) @map("fee_kobo")
+  currency      String            @default("NGN")
+  status        TransactionStatus
+  paidAt        DateTime?         @map("paid_at") @db.Timestamptz(6)
+  customerEmail String?           @map("customer_email")
+  raw           Json
+  receivedAt    DateTime          @default(now()) @map("received_at") @db.Timestamptz(6)
+
+  tenant        Tenant        @relation(fields: [tenantId], references: [id])
+  ledgerEntries LedgerEntry[]
+  matches       Match[]
+  exceptions    Exception[]
+
+  // Last line of defence against duplicates, per tenant.
+  @@unique([tenantId, provider, reference])
+  @@index([tenantId, receivedAt(sort: Desc)])
+  @@map("transactions")
+}
+
+/// APPEND-ONLY. A trigger (prisma/rls.sql) blocks UPDATE and DELETE. Fix mistakes with a reversal.
+model LedgerEntry {
+  id              BigInt          @id @default(autoincrement())
+  tenantId        String          @map("tenant_id") @db.Uuid
+  transactionId   String          @map("transaction_id") @db.Uuid
+  entryType       LedgerEntryType @map("entry_type")
+  amountKobo      BigInt          @map("amount_kobo")
+  feeKobo         BigInt          @default(0) @map("fee_kobo")
+  netKobo         BigInt          @map("net_kobo")
+  reversesEntryId BigInt?         @map("reverses_entry_id")
+  createdAt       DateTime        @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  tenant      Tenant        @relation(fields: [tenantId], references: [id])
+  transaction Transaction   @relation(fields: [transactionId], references: [id])
+  reverses    LedgerEntry?  @relation("Reversal", fields: [reversesEntryId], references: [id])
+  reversedBy  LedgerEntry[] @relation("Reversal")
+
+  @@index([tenantId, createdAt(sort: Desc)])
+  @@map("ledger_entries")
+}
+
+// ----------------------------------------------------------------------------
+// What the BANK says happened
+// ----------------------------------------------------------------------------
+
+model Statement {
+  id            String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId      String          @map("tenant_id") @db.Uuid
+  bankAccountId String?         @map("bank_account_id") @db.Uuid
+  source        StatementSource
+  filename      String?
+  status        StatementStatus @default(uploaded)
+  rowCount      Int?            @map("row_count")
+  errorMessage  String?         @map("error_message")
+  periodStart   DateTime?       @map("period_start") @db.Date
+  periodEnd     DateTime?       @map("period_end") @db.Date
+  uploadedById  String?         @map("uploaded_by_id") @db.Uuid
+  createdAt     DateTime        @default(now()) @map("created_at") @db.Timestamptz(6)
+  processedAt   DateTime?       @map("processed_at") @db.Timestamptz(6)
+
+  tenant      Tenant          @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  bankAccount BankAccount?    @relation(fields: [bankAccountId], references: [id])
+  lines       StatementLine[]
+
+  @@index([tenantId, status])
+  @@map("statements")
+}
+
+model StatementLine {
+  id          BigInt   @id @default(autoincrement())
+  tenantId    String   @map("tenant_id") @db.Uuid
+  statementId String   @map("statement_id") @db.Uuid
+  postedAt    DateTime @map("posted_at") @db.Timestamptz(6)
+  description String
+  /// Signed: credits positive, debits negative.
+  amountKobo  BigInt   @map("amount_kobo")
+  balanceKobo BigInt?  @map("balance_kobo")
+  reference   String?
+  /// Hash of the line's contents. Re-uploading the same statement cannot create duplicate lines.
+  fingerprint String
+  raw         Json
+
+  tenant     Tenant      @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  statement  Statement   @relation(fields: [statementId], references: [id], onDelete: Cascade)
+  matches    Match[]
+  exceptions Exception[]
+
+  @@unique([tenantId, fingerprint])
+  @@index([tenantId, postedAt])
+  @@index([statementId])
+  @@map("statement_lines")
+}
+
+// ----------------------------------------------------------------------------
+// The reconciliation result
+// ----------------------------------------------------------------------------
+
+/// Links up to three sides: the order, the gateway transaction, the bank line.
+model Match {
+  id              String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId        String        @map("tenant_id") @db.Uuid
+  orderId         String?       @map("order_id") @db.Uuid
+  transactionId   String?       @map("transaction_id") @db.Uuid
+  statementLineId BigInt?       @map("statement_line_id")
+  strategy        MatchStrategy
+  /// 0 to 100.
+  confidence      Int
+  /// Plain-English why, e.g. "Matched within ₦150 gateway fee tolerance". Part of the product promise.
+  reason          String
+  createdById     String?       @map("created_by_id") @db.Uuid // null = automatic
+  createdAt       DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  tenant        Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  order         Order?         @relation(fields: [orderId], references: [id])
+  transaction   Transaction?   @relation(fields: [transactionId], references: [id])
+  statementLine StatementLine? @relation(fields: [statementLineId], references: [id])
+
+  @@index([tenantId, createdAt(sort: Desc)])
+  @@index([orderId])
+  @@index([transactionId])
+  @@index([statementLineId])
+  @@map("matches")
+}
+
+/// Anything that does not reconcile. The finance officer's work queue.
+model Exception {
+  id              String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId        String          @map("tenant_id") @db.Uuid
+  type            ExceptionType
+  status          ExceptionStatus @default(open)
+  orderId         String?         @map("order_id") @db.Uuid
+  transactionId   String?         @map("transaction_id") @db.Uuid
+  statementLineId BigInt?         @map("statement_line_id")
+  expectedKobo    BigInt?         @map("expected_kobo")
+  actualKobo      BigInt?         @map("actual_kobo")
+  /// Written by the AI analyst. Cached so it is generated once.
+  aiExplanation   String?         @map("ai_explanation")
+  resolutionNote  String?         @map("resolution_note")
+  resolvedById    String?         @map("resolved_by_id") @db.Uuid
+  resolvedAt      DateTime?       @map("resolved_at") @db.Timestamptz(6)
+  createdAt       DateTime        @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  tenant        Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  order         Order?         @relation(fields: [orderId], references: [id])
+  transaction   Transaction?   @relation(fields: [transactionId], references: [id])
+  statementLine StatementLine? @relation(fields: [statementLineId], references: [id])
+
+  @@index([tenantId, status, createdAt(sort: Desc)])
+  @@map("exceptions")
+}
+
+/// One row per tenant: how strict matching should be. Edited via PUT /v1/rules.
+model MatchingRules {
+  id                     String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId               String   @unique @map("tenant_id") @db.Uuid
+  amountToleranceKobo    BigInt   @default(0) @map("amount_tolerance_kobo")
+  feeToleranceKobo       BigInt   @default(5000) @map("fee_tolerance_kobo")
+  timeWindowHours        Int      @default(72) @map("time_window_hours")
+  fuzzyEnabled           Boolean  @default(true) @map("fuzzy_enabled")
+  /// Matches at or above this confidence are accepted automatically; below it becomes an exception.
+  autoMatchMinConfidence Int      @default(90) @map("auto_match_min_confidence")
+  updatedById            String?  @map("updated_by_id") @db.Uuid
+  updatedAt              DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@map("matching_rules")
+}
+
+// ----------------------------------------------------------------------------
+// Outbound alerts to the merchant's own systems
+// ----------------------------------------------------------------------------
+
+model WebhookEndpoint {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId  String   @map("tenant_id") @db.Uuid
+  url       String
+  /// Signing secret, encrypted. Lets the merchant verify alerts really came from us.
+  secretEnc String   @map("secret_enc")
+  events    String[] // e.g. ["exception.created", "reconciliation.completed"]
+  active    Boolean  @default(true)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  tenant     Tenant            @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  deliveries WebhookDelivery[]
+
+  @@index([tenantId])
+  @@map("webhook_endpoints")
+}
+
+model WebhookDelivery {
+  id            String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId      String         @map("tenant_id") @db.Uuid
+  endpointId    String         @map("endpoint_id") @db.Uuid
+  event         String
+  payload       Json
+  status        DeliveryStatus @default(pending)
+  attempts      Int            @default(0)
+  lastError     String?        @map("last_error")
+  nextAttemptAt DateTime?      @map("next_attempt_at") @db.Timestamptz(6)
+  deliveredAt   DateTime?      @map("delivered_at") @db.Timestamptz(6)
+  createdAt     DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  tenant   Tenant          @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  endpoint WebhookEndpoint @relation(fields: [endpointId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, status])
+  @@index([status, nextAttemptAt])
+  @@map("webhook_deliveries")
+}
+
+// ----------------------------------------------------------------------------
+// Audit trail (append-only, enforced by trigger in prisma/rls.sql)
+// ----------------------------------------------------------------------------
+
+model AuditLog {
+  id         BigInt    @id @default(autoincrement())
+  /// Null for platform-level actions that belong to no tenant.
+  tenantId   String?   @map("tenant_id") @db.Uuid
+  actorType  ActorType @map("actor_type")
+  actorId    String?   @map("actor_id")
+  action     String // e.g. "exception.resolved", "api_key.revoked"
+  entityType String?   @map("entity_type")
+  entityId   String?   @map("entity_id")
+  metadata   Json      @default("{}")
+  ip         String?
+  createdAt  DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  tenant Tenant? @relation(fields: [tenantId], references: [id])
+
+  @@index([tenantId, createdAt(sort: Desc)])
+  @@index([entityType, entityId])
+  @@map("audit_logs")
+}

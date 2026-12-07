@@ -18,7 +18,7 @@ export const createWebhookQueue = (connection: Redis): PaymentQueue => {
   return {
     async add(payment) {
       // Same jobId = BullMQ refuses a second copy (extra safety layer).
-      const jobId = `${payment.provider}_${payment.reference}`.replace(/:/g, '_');
+      const jobId = `${payment.tenantId}_${payment.provider}_${payment.reference}`.replace(/:/g, '_');
       await queue.add('process-payment', payment, { jobId });
     },
   };

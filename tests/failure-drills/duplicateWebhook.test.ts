@@ -3,9 +3,15 @@ import request from 'supertest';
 import { describe, it, expect, vi } from 'vitest';
 import { buildApp } from '../../src/app';
 import type { KeyStore } from '../../src/middleware/idempotency';
-import type { PaymentQueue } from '../../src/types';
+import type { GatewaySecrets, PaymentQueue, Provider } from '../../src/types';
 
 const SECRET = 'sk_test_secret';
+const TEST_TENANT_ID = '123e4567-e89b-12d3-a456-426614174000';
+const secrets: GatewaySecrets = {
+  async getSecret(tenantId: string, provider: Provider): Promise<string | null> {
+    return tenantId === TEST_TENANT_ID && provider === 'paystack' ? SECRET : null;
+  },
+};
 
 /** In-memory stand-in for Redis. SET NX is all-or-nothing, just like the real thing. */
 class FakeStore implements KeyStore {
@@ -30,9 +36,9 @@ const sign = (body: string) => crypto.createHmac('sha512', SECRET).update(body).
 
 const setup = (queue?: PaymentQueue) => {
   const q: PaymentQueue = queue ?? { add: vi.fn().mockResolvedValue(undefined) };
-  const app = buildApp({ store: new FakeStore(), queue: q, secrets: { paystack: SECRET }, idempotencyTtlSeconds: 60 });
+  const app = buildApp({ store: new FakeStore(), queue: q, secrets, idempotencyTtlSeconds: 60 });
   const send = (body: string, signature = sign(body)) =>
-    request(app).post('/v1/webhooks/paystack').set('content-type', 'application/json').set('x-paystack-signature', signature).send(body);
+    request(app).post(`/v1/webhooks/paystack/${TEST_TENANT_ID}`).set('content-type', 'application/json').set('x-paystack-signature', signature).send(body);
   return { q, send };
 };
 
