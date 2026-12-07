@@ -7,7 +7,7 @@ export interface KeyStore {
   del(key: string): Promise<number>;
 }
 
-export const idempotencyKey = (p: NormalizedPayment): string => `idem:${p.provider}:${p.reference}`;
+export const idempotencyKey = (p: NormalizedPayment): string => `idem:${p.tenantId}:${p.provider}:${p.reference}`;
 
 /**
  * Claims the event ID with ONE atomic Redis command (SET ... NX).
